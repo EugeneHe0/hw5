@@ -17,192 +17,98 @@ SearchResult Search::findShipwreck()
     const int robotCount = mothership.getRobotCount();
     const std::vector<Location> &abysses = mothership.getAbysses();
 
-    // Last safe segment for each robot.
+    // Furthest safe segment each robot can reach.
     std::vector<int> lastSegment(robotCount, TETHER_LENGTH);
 
     for (const Location &abyss : abysses)
     {
         if (abyss.robot >= 0 && abyss.robot < robotCount)
         {
-            const int safeEnd = std::max(0, abyss.segment - 1);
+            int safeEnd = std::max(0, abyss.segment - 1);
             lastSegment[abyss.robot] =
                 std::min(lastSegment[abyss.robot], safeEnd);
         }
     }
 
-    // Normal exploration distance before moving to another robot.
-    constexpr int BASE_BATCH = 20000;
-
-    // When debris is found, briefly investigate the same path
-    // and its immediate neighbors.
-    constexpr int DEBRIS_PROBE = 20000;
-
-    // Prevent repeatedly probing exactly the same region.
-    std::vector<int> probedUntil(robotCount, 0);
-
     /*
-     * Drives one robot up to target.
+     * Stay with one robot for a while before switching.
      *
-     * sawDebris/latestDebris are used by the caller to decide
-     * whether nearby paths should be investigated.
+     * driveActiveRobot() can move at most 100 segments,
+     * but switching robots costs 200 ticks.
+     *
+     * So we perform many drives on the same robot before
+     * switching to the next robot.
      */
-    auto driveTo =
-        [&](int robot,
-            int target,
-            bool &sawDebris,
-            int &latestDebris) -> SearchResult
+    constexpr int BATCH_DISTANCE = 10000;
+
+    std::vector<bool> finished(robotCount, false);
+    int robotsRemaining = robotCount;
+
+    while (robotsRemaining > 0)
     {
-        target = std::min(target, lastSegment[robot]);
-
-        if (mothership.getRobotPosition(robot) >= target)
+        for (int robot = 0; robot < robotCount; ++robot)
         {
-            return SearchResult{false, Location{}};
-        }
-
-        if (mothership.getActiveRobot() != robot)
-        {
-            mothership.switchToRobot(robot);
-        }
-
-        while (mothership.getRobotPosition(robot) < target)
-        {
-            const int position =
-                mothership.getRobotPosition(robot);
-
-            const int distance =
-                std::min(
-                    MAX_SEGMENTS_PER_DRIVE,
-                    target - position);
-
-            DriveResult result =
-                mothership.driveActiveRobot(distance);
-
-            if (result.reason ==
-                DriveStopReason::ShipwreckFound)
-            {
-                return SearchResult{
-                    true,
-                    Location{
-                        robot,
-                        mothership.getRobotPosition(robot)
-                    }
-                };
-            }
-
-            if (result.reason ==
-                DriveStopReason::DebrisFound)
-            {
-                const int debrisSegment =
-                    mothership.getRobotPosition(robot);
-
-                seafloorSurvey.recordDebris(
-                    Location{robot, debrisSegment});
-
-                sawDebris = true;
-                latestDebris =
-                    std::max(latestDebris, debrisSegment);
-            }
-        }
-
-        return SearchResult{false, Location{}};
-    };
-
-    while (true)
-    {
-        bool allFinished = true;
-
-        for (int robot = 0;
-             robot < robotCount;
-             ++robot)
-        {
-            const int position =
-                mothership.getRobotPosition(robot);
-
-            if (position >= lastSegment[robot])
+            if (finished[robot])
             {
                 continue;
             }
 
-            allFinished = false;
+            int position = mothership.getRobotPosition(robot);
 
-            bool sawDebris = false;
-            int latestDebris = -1;
+            if (position >= lastSegment[robot])
+            {
+                finished[robot] = true;
+                --robotsRemaining;
+                continue;
+            }
+
+            if (mothership.getActiveRobot() != robot)
+            {
+                mothership.switchToRobot(robot);
+            }
 
             const int target =
-                std::min(
-                    lastSegment[robot],
-                    position + BASE_BATCH);
+                std::min(lastSegment[robot],
+                         position + BATCH_DISTANCE);
 
-            SearchResult result =
-                driveTo(
-                    robot,
-                    target,
-                    sawDebris,
-                    latestDebris);
-
-            if (result.isFound)
+            while (mothership.getRobotPosition(robot) < target)
             {
-                return result;
-            }
+                position = mothership.getRobotPosition(robot);
 
-            /*
-             * A debris hit makes this local group interesting.
-             *
-             * Probe only a limited distance so a false lead
-             * cannot consume the entire search.
-             */
-            if (sawDebris)
-            {
-                const int firstRobot =
-                    std::max(0, robot - 1);
+                const int distance =
+                    std::min(MAX_SEGMENTS_PER_DRIVE,
+                             target - position);
 
-                const int lastRobot =
-                    std::min(robotCount - 1, robot + 1);
+                DriveResult result =
+                    mothership.driveActiveRobot(distance);
 
-                for (int nearby = firstRobot;
-                     nearby <= lastRobot;
-                     ++nearby)
+                if (result.reason == DriveStopReason::ShipwreckFound)
                 {
-                    const int probeTarget =
-                        std::min(
-                            lastSegment[nearby],
-                            latestDebris + DEBRIS_PROBE);
+                    return SearchResult{
+                        true,
+                        Location{
+                            robot,
+                            mothership.getRobotPosition(robot)
+                        }
+                    };
+                }
 
-                    if (probeTarget <=
-                        mothership.getRobotPosition(nearby))
-                    {
-                        continue;
-                    }
-
-                    if (probeTarget <=
-                        probedUntil[nearby])
-                    {
-                        continue;
-                    }
-
-                    probedUntil[nearby] = probeTarget;
-
-                    bool ignoredDebris = false;
-                    int ignoredSegment = -1;
-
-                    result =
-                        driveTo(
-                            nearby,
-                            probeTarget,
-                            ignoredDebris,
-                            ignoredSegment);
-
-                    if (result.isFound)
-                    {
-                        return result;
-                    }
+                if (result.reason == DriveStopReason::DebrisFound)
+                {
+                    seafloorSurvey.recordDebris(
+                        Location{
+                            robot,
+                            mothership.getRobotPosition(robot)
+                        });
                 }
             }
-        }
 
-        if (allFinished)
-        {
-            break;
+            if (mothership.getRobotPosition(robot) >=
+                lastSegment[robot])
+            {
+                finished[robot] = true;
+                --robotsRemaining;
+            }
         }
     }
 
