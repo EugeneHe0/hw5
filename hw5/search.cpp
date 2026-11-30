@@ -28,7 +28,7 @@ SearchResult Search::findShipwreck()
         }
     }
 
-    constexpr int BATCH_DISTANCE = 10000;
+    constexpr int BATCH_DISTANCE = 20000;
 
     std::vector<bool> finished(robotCount, false);
 
