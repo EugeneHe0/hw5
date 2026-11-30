@@ -5,60 +5,112 @@
 #include "search.h"
 
 #include <algorithm>
+#include <vector>
 
 Search::Search(Mothership &mothership)
     : mothership(mothership)
-// , robotSelector(mothership, seafloorSurvey) /* EXAMPLE
 {
 }
 
 SearchResult Search::findShipwreck()
 {
-  /* TOY APPROACH - Depth First Search - (CHANGE OR REPLACE) */
-  const std::vector<Location> &abysses = mothership.getAbysses();
-  for (int robot = 0; robot < mothership.getRobotCount(); ++robot)
-  {
-    bool hasAbyss = false;
-    int abyssSegment = 0;
+    const int robotCount = mothership.getRobotCount();
+    const std::vector<Location> &abysses = mothership.getAbysses();
+
+    // Furthest safe segment each robot can reach.
+    std::vector<int> lastSegment(robotCount, TETHER_LENGTH);
+
     for (const Location &abyss : abysses)
     {
-      if (abyss.robot == robot)
-      {
-        hasAbyss = true;
-        abyssSegment = abyss.segment;
-        break;
-      }
+        if (abyss.robot >= 0 && abyss.robot < robotCount)
+        {
+            int safeEnd = std::max(0, abyss.segment - 1);
+            lastSegment[abyss.robot] =
+                std::min(lastSegment[abyss.robot], safeEnd);
+        }
     }
 
-    int lastSegment = TETHER_LENGTH;
-    if (hasAbyss)
+    /*
+     * Stay with one robot for a while before switching.
+     *
+     * driveActiveRobot() can move at most 100 segments,
+     * but switching robots costs 200 ticks.
+     *
+     * So we perform many drives on the same robot before
+     * switching to the next robot.
+     */
+    constexpr int BATCH_DISTANCE = 10000;
+
+    std::vector<bool> finished(robotCount, false);
+    int robotsRemaining = robotCount;
+
+    while (robotsRemaining > 0)
     {
-      lastSegment = std::min(TETHER_LENGTH, abyssSegment - 1);
+        for (int robot = 0; robot < robotCount; ++robot)
+        {
+            if (finished[robot])
+            {
+                continue;
+            }
+
+            int position = mothership.getRobotPosition(robot);
+
+            if (position >= lastSegment[robot])
+            {
+                finished[robot] = true;
+                --robotsRemaining;
+                continue;
+            }
+
+            if (mothership.getActiveRobot() != robot)
+            {
+                mothership.switchToRobot(robot);
+            }
+
+            const int target =
+                std::min(lastSegment[robot],
+                         position + BATCH_DISTANCE);
+
+            while (mothership.getRobotPosition(robot) < target)
+            {
+                position = mothership.getRobotPosition(robot);
+
+                const int distance =
+                    std::min(MAX_SEGMENTS_PER_DRIVE,
+                             target - position);
+
+                DriveResult result =
+                    mothership.driveActiveRobot(distance);
+
+                if (result.reason == DriveStopReason::ShipwreckFound)
+                {
+                    return SearchResult{
+                        true,
+                        Location{
+                            robot,
+                            mothership.getRobotPosition(robot)
+                        }
+                    };
+                }
+
+                if (result.reason == DriveStopReason::DebrisFound)
+                {
+                    seafloorSurvey.recordDebris(
+                        Location{
+                            robot,
+                            mothership.getRobotPosition(robot)
+                        });
+                }
+            }
+
+            if (mothership.getRobotPosition(robot) >=
+                lastSegment[robot])
+            {
+                finished[robot] = true;
+                --robotsRemaining;
+            }
+        }
     }
 
-    if (mothership.getRobotPosition(robot) >= lastSegment)
-    {
-      continue;
-    }
-    mothership.switchToRobot(robot);
-
-    while (mothership.getRobotPosition(robot) < lastSegment)
-    {
-      const int safeDistance = lastSegment - mothership.getRobotPosition(robot);
-      DriveResult result = mothership.driveActiveRobot(
-          std::min(MAX_SEGMENTS_PER_DRIVE, safeDistance));
-
-      if (result.reason == DriveStopReason::ShipwreckFound)
-      {
-        return SearchResult{true, Location{robot, mothership.getRobotPosition(robot)}};
-      }
-
-      if (result.reason == DriveStopReason::DebrisFound)
-      {
-        seafloorSurvey.recordDebris({robot, mothership.getRobotPosition(robot)});
-      }
-    }
-  }
-
-  return SearchResult{false, Location{}};
+    return SearchResult{false, Location{}};
 }
